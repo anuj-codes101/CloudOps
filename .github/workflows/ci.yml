@@ -85,7 +85,7 @@ jobs:
               \"docker pull ghcr.io/anuj-codes101/cloudops:$IMAGE_TAG\",
               \"docker rm -f cloudops-container || true\",
               \"docker run -d --name cloudops-container --restart unless-stopped -p 127.0.0.1:8000:8000 ghcr.io/anuj-codes101/cloudops:$IMAGE_TAG\",
-              \"for i in {1..15}; do if curl -fsS http://127.0.0.1:8000/health; then exit 0; fi; sleep 2; done\",
+              \"for i in $(seq 1 15); do if curl -fsS http://127.0.0.1:8000/health; then exit 0; fi; sleep 2; done",
               \"exit 1\"
             ]" \
             --query "Command.CommandId" \
