@@ -13,6 +13,7 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: anuj-codes101/cloudops
+  AWS_REGION: ap-south-1
 
 jobs:
   build-and-deploy:
@@ -24,12 +25,15 @@ jobs:
       id-token: write
 
     steps:
+      # 1. Checkout source code
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 2. Configure Docker Buildx
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # 3. Login to GitHub Container Registry
       - name: Log in to GitHub Container Registry
         if: github.event_name == 'push'
         uses: docker/login-action@v3
@@ -38,57 +42,65 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # 4. Build Docker image and publish on push
       - name: Build and publish Docker image
-        if: github.event_name == 'push'
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: true
+          push: ${{ github.event_name == 'push' }}
           tags: |
             ghcr.io/anuj-codes101/cloudops:latest
             ghcr.io/anuj-codes101/cloudops:${{ github.sha }}
 
-      # Temporary diagnostic: inspect OIDC claims, never print the token.
-      - name: Debug GitHub OIDC claims
+      # 5. Authenticate with AWS using GitHub OIDC
+      - name: Configure AWS credentials using OIDC
         if: github.event_name == 'push'
-        uses: actions/github-script@v7
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          script: |
-            const token = await core.getIDToken('sts.amazonaws.com');
-            const payload = JSON.parse(
-              Buffer.from(token.split('.')[1], 'base64url').toString()
-            );
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
 
-            core.info(`Issuer: ${payload.iss}`);
-            core.info(`Audience: ${payload.aud}`);
-            core.info(`Subject: ${payload.sub}`);
+      # 6. Verify AWS authentication
+      - name: Verify AWS identity
+        if: github.event_name == 'push'
+        run: |
+          aws sts get-caller-identity
 
-      
+      # 7. Deploy application to EC2 using SSM
       - name: Deploy to EC2 using AWS Systems Manager
         if: github.event_name == 'push'
         env:
           EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
           IMAGE_TAG: ${{ github.sha }}
+          AWS_REGION: ${{ env.AWS_REGION }}
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Starting CloudOps deployment..."
+          export AWS_DEFAULT_REGION="$AWS_REGION"
 
+          echo "Starting CloudOps deployment..."
+          echo "Region: $AWS_REGION"
+          echo "Instance: $EC2_INSTANCE_ID"
+          echo "Image tag: $IMAGE_TAG"
+
+          # Build valid JSON for SSM
           PARAMETERS=$(jq -n --arg tag "$IMAGE_TAG" '{
             commands: [
               "set -e",
               ("docker pull ghcr.io/anuj-codes101/cloudops:" + $tag),
               "docker rm -f cloudops-container || true",
               ("docker run -d --name cloudops-container --restart unless-stopped -p 127.0.0.1:8000:8000 ghcr.io/anuj-codes101/cloudops:" + $tag),
-              "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do if curl -fsS http://127.0.0.1:8000/health; then exit 0; fi; sleep 2; done",
-              "echo Health check failed",
+              "for i in $(seq 1 15); do if curl -fsS http://127.0.0.1:8000/health; then exit 0; fi; sleep 2; done",
+              "echo Application health check failed",
               "docker logs cloudops-container",
               "exit 1"
             ]
           }')
 
+          # Send deployment command to EC2
           COMMAND_ID=$(aws ssm send-command \
+            --region "$AWS_REGION" \
             --instance-ids "$EC2_INSTANCE_ID" \
             --document-name "AWS-RunShellScript" \
             --comment "Deploy CloudOps application" \
@@ -98,8 +110,11 @@ jobs:
 
           echo "Deployment command ID: $COMMAND_ID"
 
+          # Wait for deployment result
           for i in {1..30}; do
+
             STATUS=$(aws ssm get-command-invocation \
+              --region "$AWS_REGION" \
               --command-id "$COMMAND_ID" \
               --instance-id "$EC2_INSTANCE_ID" \
               --query "Status" \
@@ -116,7 +131,10 @@ jobs:
                [ "$STATUS" = "Cancelled" ] || \
                [ "$STATUS" = "TimedOut" ]; then
 
+              echo "Deployment failed. SSM execution details:"
+
               aws ssm get-command-invocation \
+                --region "$AWS_REGION" \
                 --command-id "$COMMAND_ID" \
                 --instance-id "$EC2_INSTANCE_ID"
 
@@ -127,8 +145,4 @@ jobs:
           done
 
           echo "Deployment polling timed out."
-          exit 1
-
-
-          echo "Deployment status polling timed out."
           exit 1
